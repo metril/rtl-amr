@@ -1,5 +1,5 @@
 # The mux port (1234) is intentionally NOT published; other containers join the
-# internal network and use rtl-amr:1234 (e.g. Winnow: RTL_TCP_SERVER=rtl-amr:1234).
+# internal `rtl-amr` network and use rtl-amr:1234 (e.g. Winnow: RTL_TCP_SERVER=rtl-amr:1234).
 services:
   rtl-amr:
     image: ghcr.io/metril/rtl-amr:latest
@@ -12,7 +12,7 @@ services:
     # by a host gid; pick whichever matches `ls -ln /dev/bus/usb/*/*` on the host.
     group_add:
       - plugdev
-    networks: [rtl-amr]
+    networks: [rtl-amr, egress]
     read_only: true
     tmpfs:
       - /tmp
@@ -24,3 +24,6 @@ networks:
   rtl-amr:
     name: rtl-amr
     internal: true
+  # Ordinary bridge for outbound MQTT/VictoriaMetrics traffic; nothing is published.
+  egress:
+    driver: bridge
