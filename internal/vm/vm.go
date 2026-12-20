@@ -4,6 +4,7 @@ package vm
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -34,7 +35,7 @@ func Line(u pipeline.Update, host string) string {
 	if u.HasRate {
 		b.WriteString(",rate=" + strconv.FormatFloat(u.Rate, 'f', -1, 64))
 	}
-	b.WriteString(" " + strconv.FormatInt(u.At.UnixNano(), 10))
+	b.WriteString(" " + strconv.FormatInt(u.Now.UnixNano(), 10))
 	return b.String()
 }
 
@@ -50,6 +51,7 @@ type Writer struct {
 
 	mu   sync.Mutex
 	buf  []string
+	base uint64 // sequence number of buf[0]
 	wake chan struct{}
 }
 
@@ -69,6 +71,7 @@ func (w *Writer) Submit(u pipeline.Update) {
 	w.mu.Lock()
 	if len(w.buf) >= w.MaxBuffer {
 		w.buf = w.buf[1:]
+		w.base++
 		w.Log.Warn("vm buffer full, dropping oldest line")
 	}
 	w.buf = append(w.buf, line)
@@ -86,22 +89,40 @@ func (w *Writer) Pending() int {
 	return len(w.buf)
 }
 
-func (w *Writer) take(n int) []string {
+// take copies up to n lines and returns them with the sequence number of the first.
+func (w *Writer) take(n int) ([]string, uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if n > len(w.buf) {
 		n = len(w.buf)
 	}
-	return append([]string(nil), w.buf[:n]...)
+	return append([]string(nil), w.buf[:n]...), w.base
 }
 
-func (w *Writer) drop(n int) {
+// drop removes n lines that started at sequence seq, tolerating lines that
+// were trimmed from the front while the batch was in flight.
+func (w *Writer) drop(seq uint64, n int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if n > len(w.buf) {
-		n = len(w.buf)
+	k := int64(seq) + int64(n) - int64(w.base)
+	if k <= 0 {
+		return
 	}
-	w.buf = w.buf[n:]
+	if k > int64(len(w.buf)) {
+		k = int64(len(w.buf))
+	}
+	w.buf = w.buf[k:]
+	w.base += uint64(k)
+}
+
+type statusError struct{ code int }
+
+func (e statusError) Error() string { return fmt.Sprintf("vm write: HTTP %d", e.code) }
+
+// permanent reports whether retrying the same batch cannot succeed.
+func (e statusError) permanent() bool {
+	c := e.code
+	return c >= 400 && c < 500 && c != 401 && c != 403 && c != 429
 }
 
 func (w *Writer) post(ctx context.Context, lines []string) error {
@@ -120,20 +141,28 @@ func (w *Writer) post(ctx context.Context, lines []string) error {
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("vm write: HTTP %d", resp.StatusCode)
+		return statusError{resp.StatusCode}
 	}
 	return nil
 }
 
-// Run ships buffered lines until ctx ends (then makes one last flush attempt).
+// Run ships buffered lines until ctx ends, then makes a final flush attempt
+// with a fresh 5 s context.
 func (w *Writer) Run(ctx context.Context) {
+	defer w.finalFlush()
 	backoff := w.MinBackoff
 	for {
 		for w.Pending() > 0 {
-			lines := w.take(200)
+			lines, seq := w.take(200)
 			if err := w.post(ctx, lines); err != nil {
 				if ctx.Err() != nil {
 					return
+				}
+				var se statusError
+				if errors.As(err, &se) && se.permanent() {
+					w.Log.Error("vm rejected batch, dropping it", "err", err, "lines", len(lines))
+					w.drop(seq, len(lines))
+					continue
 				}
 				w.Log.Warn("vm write failed, will retry", "err", err, "pending", w.Pending(), "in", backoff)
 				select {
@@ -145,12 +174,25 @@ func (w *Writer) Run(ctx context.Context) {
 				continue
 			}
 			backoff = w.MinBackoff
-			w.drop(len(lines))
+			w.drop(seq, len(lines))
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-w.wake:
 		}
+	}
+}
+
+func (w *Writer) finalFlush() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for w.Pending() > 0 {
+		lines, seq := w.take(200)
+		if err := w.post(ctx, lines); err != nil {
+			w.Log.Warn("vm final flush failed", "err", err, "pending", w.Pending())
+			return
+		}
+		w.drop(seq, len(lines))
 	}
 }

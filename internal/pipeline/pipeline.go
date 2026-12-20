@@ -28,10 +28,12 @@ type Update struct {
 	Meter   config.Meter
 	Kind    Kind
 	Raw     uint32
-	Total   float64 // raw * multiplier
+	Total   float64 // (raw + wraps*2^24) * multiplier
 	Rate    float64 // W (electric), ft3/h (gas), unit/h (water)
 	HasRate bool
-	At      time.Time
+	At      time.Time // when the meter was last heard (drives last_seen)
+	Now     time.Time // processing time (used for the VM timestamp)
+	Rebased bool      // a sustained regression was accepted as the new baseline
 }
 
 // RateUnit is the unit string for Update.Rate.
@@ -73,12 +75,17 @@ func RateOf(m config.Meter, delta, secs float64) float64 {
 	return delta * 3600 / secs
 }
 
+const counterSpan = 1 << 24 // SCM consumption is a 24-bit counter
+
 type state struct {
 	have       bool
 	raw        uint32
+	eff        uint64 // raw + offset
+	offset     uint64 // accumulated 24-bit wraps
 	floor      float64
 	haveTick   bool
 	lastChange time.Time
+	lastHeard  time.Time
 	rate       float64
 	hasRate    bool
 	lastPub    time.Time
@@ -90,7 +97,8 @@ type state struct {
 type Pipeline struct {
 	Log          *slog.Logger
 	PublishEvery time.Duration // min gap for Seen/Decay updates
-	ConfirmJumps int           // identical out-of-range readings required to accept a big jump
+	ConfirmJumps int           // identical out-of-range readings required to accept a jump/regression
+	SilenceAfter time.Duration // stop decaying and clear the rate after this much silence (0 = never)
 
 	meters map[uint32]config.Meter
 	st     map[uint32]*state
@@ -115,7 +123,33 @@ func (p *Pipeline) Seed(id uint32, total float64) {
 
 func (p *Pipeline) update(m config.Meter, s *state, k Kind, now time.Time) Update {
 	s.lastPub = now
-	return Update{Meter: m, Kind: k, Raw: s.raw, Total: float64(s.raw) * m.Multiplier, Rate: s.rate, HasRate: s.hasRate, At: now}
+	return Update{Meter: m, Kind: k, Raw: s.raw, Total: float64(s.eff) * m.Multiplier, Rate: s.rate, HasRate: s.hasRate, At: s.lastHeard, Now: now}
+}
+
+// initialOffset picks the wrap offset for the first reading so that it lines
+// up with the retained floor (the counter may have wrapped before a restart).
+func initialOffset(raw uint32, floorRaw float64) uint64 {
+	if floorRaw <= 0 {
+		return 0
+	}
+	k := uint64(floorRaw / counterSpan)
+	for _, off := range []uint64{k * counterSpan, (k + 1) * counterSpan} {
+		if float64(uint64(raw)+off) >= floorRaw-1e-6 {
+			return off
+		}
+	}
+	return k * counterSpan
+}
+
+// confirmed counts identical consecutive out-of-range readings and reports
+// whether they have repeated often enough to be believed.
+func (p *Pipeline) confirmed(s *state, raw uint32) bool {
+	if s.pendN > 0 && s.pendRaw == raw {
+		s.pendN++
+	} else {
+		s.pendRaw, s.pendN = raw, 1
+	}
+	return s.pendN >= p.ConfirmJumps
 }
 
 // Handle processes one decoded reading.
@@ -125,52 +159,71 @@ func (p *Pipeline) Handle(id, raw uint32, now time.Time) (Update, bool) {
 		return Update{}, false
 	}
 	s := p.st[id]
-	total := float64(raw) * m.Multiplier
+	s.lastHeard = now
 
-	if total < s.floor-1e-9 {
-		p.Log.Warn("reading below retained total, rejected", "meter", id, "total", total, "floor", s.floor)
-		return Update{}, false
+	// Reference count to compare against: last accepted, or the retained floor.
+	var ref uint64
+	hasRef := s.have
+	floorRaw := s.floor / m.Multiplier
+	if s.have {
+		ref = s.eff
+		// 24-bit rollover: a large drop that lands just past zero is a wrap.
+		if raw < s.raw && s.raw-raw > counterSpan/2 && uint64(raw)+counterSpan-uint64(s.raw) <= uint64(m.MaxDelta) {
+			s.offset += counterSpan
+		}
+	} else if s.floor > 0 {
+		s.offset = initialOffset(raw, floorRaw)
+		ref, hasRef = uint64(math.Ceil(floorRaw-1e-6)), true
 	}
-	if !s.have {
-		s.have, s.raw, s.lastChange = true, raw, now
+	eff := uint64(raw) + s.offset
+
+	if !hasRef { // very first reading, nothing to compare with
+		s.have, s.raw, s.eff, s.lastChange = true, raw, eff, now
 		return p.update(m, s, KindReading, now), true
 	}
-	switch {
-	case raw == s.raw:
+	if s.have && eff == ref {
 		s.pendN = 0
 		if now.Sub(s.lastPub) >= p.PublishEvery {
 			return p.update(m, s, KindSeen, now), true
 		}
 		return Update{}, false
-	case raw < s.raw:
-		p.Log.Warn("counter regression, rejected", "meter", id, "raw", raw, "last", s.raw)
-		return Update{}, false
 	}
-
-	delta := raw - s.raw
-	if delta > m.MaxDelta {
-		if s.pendN > 0 && s.pendRaw == raw {
-			s.pendN++
-		} else {
-			s.pendRaw, s.pendN = raw, 1
-		}
-		if s.pendN < p.ConfirmJumps {
-			p.Log.Warn("implausible jump, rejected", "meter", id, "raw", raw, "last", s.raw, "delta", delta, "max", m.MaxDelta)
+	if eff < ref {
+		if !p.confirmed(s, raw) {
+			p.Log.Warn("counter regression, rejected", "meter", id, "raw", raw, "last", s.raw, "floor", s.floor)
 			return Update{}, false
 		}
-		p.Log.Warn("jump confirmed by repeats, accepted", "meter", id, "raw", raw, "last", s.raw)
+		p.Log.Warn("sustained regression, re-baselining", "meter", id, "raw", raw)
+		s.floor, s.offset, s.pendN = 0, 0, 0
+		s.have, s.raw, s.eff, s.lastChange, s.haveTick, s.hasRate = true, raw, uint64(raw), now, false, false
+		u := p.update(m, s, KindReading, now)
+		u.Rebased = true
+		return u, true
+	}
+
+	delta := eff - ref
+	switch {
+	case delta > uint64(m.MaxDelta):
+		if !p.confirmed(s, raw) {
+			p.Log.Warn("implausible jump, rejected", "meter", id, "raw", raw, "ref", ref, "delta", delta, "max", m.MaxDelta)
+			return Update{}, false
+		}
+		p.Log.Warn("jump confirmed by repeats, accepted", "meter", id, "raw", raw)
 		s.haveTick, s.hasRate = false, false
-	} else if s.haveTick {
+	case s.have && s.haveTick:
 		s.rate = RateOf(m, float64(delta)*m.Multiplier, now.Sub(s.lastChange).Seconds())
 		s.hasRate = true
 	}
+	first := !s.have
 	s.pendN = 0
-	s.raw, s.lastChange, s.haveTick = raw, now, true
+	s.have, s.raw, s.eff, s.lastChange = true, raw, eff, now
+	s.haveTick = !first // the first observation is not a real tick
 	return p.update(m, s, KindReading, now), true
 }
 
 // Tick emits decayed-rate updates for meters that have gone without a counter
-// tick: the rate cannot exceed one count over the elapsed time.
+// tick: the rate cannot exceed one count over the elapsed time. Once a meter
+// has been silent longer than SilenceAfter the rate is cleared instead.
 func (p *Pipeline) Tick(now time.Time) []Update {
 	var out []Update
 	for id, s := range p.st {
@@ -178,6 +231,11 @@ func (p *Pipeline) Tick(now time.Time) []Update {
 			continue
 		}
 		m := p.meters[id]
+		if p.SilenceAfter > 0 && now.Sub(s.lastHeard) > p.SilenceAfter {
+			s.hasRate, s.rate = false, 0
+			out = append(out, p.update(m, s, KindDecay, now))
+			continue
+		}
 		bound := RateOf(m, m.Multiplier, now.Sub(s.lastChange).Seconds())
 		if math.IsNaN(bound) || bound >= s.rate {
 			continue

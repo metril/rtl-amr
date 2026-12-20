@@ -138,6 +138,7 @@ func run() error {
 
 	// Pipeline loop (single owner of state).
 	pl := pipeline.New(log, cfg.Meters)
+	pl.SilenceAfter = cfg.MeterSilenceWarn
 	emit := func(u pipeline.Update) {
 		log.Debug("update", "meter", u.Meter.ID, "kind", u.Kind, "total", u.Total, "rate", u.Rate)
 		if u.Kind == pipeline.KindReading {

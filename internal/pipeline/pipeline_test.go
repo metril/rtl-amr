@@ -153,3 +153,94 @@ func TestDecay(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+func TestAtIsLastHeardNotNow(t *testing.T) {
+	t.Parallel()
+	p := newP()
+	p.Handle(1, 100, t0)
+	heard := t0.Add(5 * time.Minute)
+	u, ok := p.Handle(1, 100, heard) // duplicate heartbeat
+	if !ok || !u.At.Equal(heard) || !u.Now.Equal(heard) {
+		t.Fatalf("%+v", u)
+	}
+	p.Handle(1, 101, t0.Add(10*time.Minute))
+	p.Handle(1, 102, t0.Add(30*time.Minute))
+	d := p.Tick(t0.Add(3 * time.Hour))
+	if len(d) != 1 || !d[0].At.Equal(t0.Add(30*time.Minute)) || !d[0].Now.Equal(t0.Add(3*time.Hour)) {
+		t.Fatalf("decay At must be last heard: %+v", d)
+	}
+}
+
+func TestSilenceClearsRate(t *testing.T) {
+	t.Parallel()
+	p := newP()
+	p.SilenceAfter = 30 * time.Minute
+	p.Handle(1, 100, t0)
+	p.Handle(1, 101, t0.Add(time.Minute))
+	p.Handle(1, 102, t0.Add(21*time.Minute))
+	got := p.Tick(t0.Add(2 * time.Hour))
+	if len(got) != 1 || got[0].HasRate {
+		t.Fatalf("rate must be cleared after silence: %+v", got)
+	}
+	if got := p.Tick(t0.Add(4 * time.Hour)); len(got) != 0 {
+		t.Fatal("no further decay after silence")
+	}
+}
+
+func TestFirstReadingChecksFloor(t *testing.T) {
+	t.Parallel()
+	p := newP()
+	p.Seed(1, 1000)
+	for i := 1; i <= 2; i++ {
+		if _, ok := p.Handle(1, 5000, t0.Add(time.Duration(i)*time.Second)); ok {
+			t.Fatal("implausible first reading accepted")
+		}
+	}
+	if u, ok := p.Handle(1, 5000, t0.Add(3*time.Second)); !ok || u.Raw != 5000 {
+		t.Fatal("confirmed first reading should be accepted")
+	}
+	p2 := newP()
+	p2.Seed(1, 1000)
+	if _, ok := p2.Handle(1, 1050, t0); !ok {
+		t.Fatal("plausible first reading rejected")
+	}
+}
+
+func TestSustainedRegressionRebases(t *testing.T) {
+	t.Parallel()
+	p := newP()
+	p.Seed(1, 1000)
+	p.Handle(1, 1000, t0)
+	for i := 1; i <= 2; i++ {
+		if _, ok := p.Handle(1, 10, t0.Add(time.Duration(i)*time.Minute)); ok {
+			t.Fatal("regression accepted early")
+		}
+	}
+	u, ok := p.Handle(1, 10, t0.Add(3*time.Minute))
+	if !ok || !u.Rebased || u.Raw != 10 || u.Total != 10 {
+		t.Fatalf("%+v %v", u, ok)
+	}
+	if u, ok := p.Handle(1, 11, t0.Add(4*time.Minute)); !ok || u.Total != 11 {
+		t.Fatalf("floor must be cleared after rebase: %+v %v", u, ok)
+	}
+}
+
+func TestCounterWrap(t *testing.T) {
+	t.Parallel()
+	p := newP()
+	p.Handle(1, counterSpan-3, t0)
+	u, ok := p.Handle(1, 2, t0.Add(time.Minute)) // +5 across the wrap
+	if !ok || u.Total != float64(counterSpan+2) || u.Raw != 2 {
+		t.Fatalf("wrap not handled: %+v %v", u, ok)
+	}
+	u, ok = p.Handle(1, 3, t0.Add(2*time.Minute))
+	if !ok || u.Total != float64(counterSpan+3) {
+		t.Fatalf("%+v", u)
+	}
+	// restart after wrap: retained floor lines the offset up
+	p2 := newP()
+	p2.Seed(1, float64(counterSpan+3))
+	if u, ok := p2.Handle(1, 4, t0); !ok || u.Total != float64(counterSpan+4) {
+		t.Fatalf("restart after wrap: %+v %v", u, ok)
+	}
+}
