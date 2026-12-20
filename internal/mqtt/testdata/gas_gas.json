@@ -1,0 +1,24 @@
+{
+  "availability_topic": "rtl_amr/availability",
+  "device": {
+    "identifiers": [
+      "rtl_amr_87654321"
+    ],
+    "manufacturer": "Itron",
+    "model": "ERT SCM gas meter",
+    "name": "Gas Meter"
+  },
+  "device_class": "gas",
+  "has_entity_name": true,
+  "name": "Gas",
+  "origin": {
+    "name": "rtl-amr"
+  },
+  "payload_available": "online",
+  "payload_not_available": "offline",
+  "state_class": "total_increasing",
+  "state_topic": "rtl_amr/87654321/state",
+  "unique_id": "rtl_amr_87654321_gas",
+  "unit_of_measurement": "CCF",
+  "value_template": "{{ value_json.total }}"
+}

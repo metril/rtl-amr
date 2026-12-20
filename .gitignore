@@ -1,0 +1,5 @@
+.env
+/rtl-amr
+*.test
+*.out
+coverage.*

@@ -1,0 +1,24 @@
+{
+  "availability_topic": "rtl_amr/availability",
+  "device": {
+    "identifiers": [
+      "rtl_amr_12345678"
+    ],
+    "manufacturer": "Itron",
+    "model": "ERT SCM electric meter",
+    "name": "House"
+  },
+  "device_class": "energy",
+  "has_entity_name": true,
+  "name": "Energy",
+  "origin": {
+    "name": "rtl-amr"
+  },
+  "payload_available": "online",
+  "payload_not_available": "offline",
+  "state_class": "total_increasing",
+  "state_topic": "rtl_amr/12345678/state",
+  "unique_id": "rtl_amr_12345678_energy",
+  "unit_of_measurement": "kWh",
+  "value_template": "{{ value_json.total }}"
+}

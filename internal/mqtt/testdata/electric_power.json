@@ -1,0 +1,25 @@
+{
+  "availability_topic": "rtl_amr/availability",
+  "device": {
+    "identifiers": [
+      "rtl_amr_12345678"
+    ],
+    "manufacturer": "Itron",
+    "model": "ERT SCM electric meter",
+    "name": "House"
+  },
+  "device_class": "power",
+  "expire_after": 3600,
+  "has_entity_name": true,
+  "name": "Power",
+  "origin": {
+    "name": "rtl-amr"
+  },
+  "payload_available": "online",
+  "payload_not_available": "offline",
+  "state_class": "measurement",
+  "state_topic": "rtl_amr/12345678/state",
+  "unique_id": "rtl_amr_12345678_power",
+  "unit_of_measurement": "W",
+  "value_template": "{{ value_json.rate if value_json.rate is defined else 'unknown' }}"
+}

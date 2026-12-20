@@ -1,0 +1,25 @@
+{
+  "availability_topic": "rtl_amr/availability",
+  "device": {
+    "identifiers": [
+      "rtl_amr_87654321"
+    ],
+    "manufacturer": "Itron",
+    "model": "ERT SCM gas meter",
+    "name": "Gas Meter"
+  },
+  "device_class": "volume_flow_rate",
+  "expire_after": 3600,
+  "has_entity_name": true,
+  "name": "Flow",
+  "origin": {
+    "name": "rtl-amr"
+  },
+  "payload_available": "online",
+  "payload_not_available": "offline",
+  "state_class": "measurement",
+  "state_topic": "rtl_amr/87654321/state",
+  "unique_id": "rtl_amr_87654321_flow",
+  "unit_of_measurement": "ft³/h",
+  "value_template": "{{ value_json.rate if value_json.rate is defined else 'unknown' }}"
+}

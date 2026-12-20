@@ -1,0 +1,155 @@
+package pipeline
+
+import (
+	"io"
+	"log/slog"
+	"math"
+	"testing"
+	"time"
+
+	"github.com/metril/rtl-amr/internal/config"
+)
+
+var (
+	elec = config.Meter{ID: 1, Name: "E", Type: "electric", Multiplier: 1, Unit: "kWh", MaxDelta: 100}
+	gas  = config.Meter{ID: 2, Name: "G", Type: "gas", Multiplier: 0.01, Unit: "CCF", MaxDelta: 1000}
+	t0   = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+)
+
+func newP() *Pipeline {
+	return New(slog.New(slog.NewTextHandler(io.Discard, nil)), []config.Meter{elec, gas})
+}
+
+func near(a, b float64) bool { return math.Abs(a-b) < 1e-6*math.Max(1, math.Abs(b)) }
+
+func TestFirstReadingAndMultiplier(t *testing.T) {
+	t.Parallel()
+	p := newP()
+	u, ok := p.Handle(2, 12345, t0)
+	if !ok || u.Kind != KindReading || !near(u.Total, 123.45) || u.HasRate {
+		t.Fatalf("%+v %v", u, ok)
+	}
+	if _, ok := p.Handle(99, 1, t0); ok {
+		t.Fatal("unknown meter accepted")
+	}
+}
+
+func TestDedupe(t *testing.T) {
+	t.Parallel()
+	p := newP()
+	p.Handle(1, 100, t0)
+	if _, ok := p.Handle(1, 100, t0.Add(10*time.Second)); ok {
+		t.Fatal("duplicate within 60s should be dropped")
+	}
+	u, ok := p.Handle(1, 100, t0.Add(61*time.Second))
+	if !ok || u.Kind != KindSeen {
+		t.Fatalf("expected Seen heartbeat, got %+v %v", u, ok)
+	}
+}
+
+func TestRegressionRejected(t *testing.T) {
+	t.Parallel()
+	p := newP()
+	p.Handle(1, 100, t0)
+	if _, ok := p.Handle(1, 99, t0.Add(time.Minute)); ok {
+		t.Fatal("regression accepted")
+	}
+	if u, ok := p.Handle(1, 101, t0.Add(2*time.Minute)); !ok || u.Raw != 101 {
+		t.Fatal("recovery failed")
+	}
+}
+
+func TestJumpRejectedUntilConfirmed(t *testing.T) {
+	t.Parallel()
+	p := newP()
+	p.Handle(1, 100, t0)
+	for i := 1; i <= 2; i++ {
+		if _, ok := p.Handle(1, 5000, t0.Add(time.Duration(i)*30*time.Second)); ok {
+			t.Fatalf("jump accepted on repeat %d", i)
+		}
+	}
+	u, ok := p.Handle(1, 5000, t0.Add(90*time.Second))
+	if !ok || u.Raw != 5000 || u.HasRate {
+		t.Fatalf("confirmed jump: %+v %v", u, ok)
+	}
+	// a different outlier resets confirmation
+	p2 := newP()
+	p2.Handle(1, 100, t0)
+	p2.Handle(1, 5000, t0.Add(time.Second))
+	p2.Handle(1, 6000, t0.Add(2*time.Second))
+	if _, ok := p2.Handle(1, 5000, t0.Add(3*time.Second)); ok {
+		t.Fatal("non-consecutive repeats must not confirm")
+	}
+}
+
+func TestSeedFloor(t *testing.T) {
+	t.Parallel()
+	p := newP()
+	p.Seed(1, 500)
+	if _, ok := p.Handle(1, 499, t0); ok {
+		t.Fatal("below retained floor accepted")
+	}
+	if _, ok := p.Handle(1, 500, t0); !ok {
+		t.Fatal("equal to floor rejected")
+	}
+}
+
+func TestElectricRate(t *testing.T) {
+	t.Parallel()
+	p := newP()
+	p.Handle(1, 100, t0)
+	// first tick establishes the reference, no rate yet
+	u, _ := p.Handle(1, 101, t0.Add(10*time.Minute))
+	if u.HasRate {
+		t.Fatal("rate from startup baseline")
+	}
+	// 1 kWh in 20 min = 3 kW
+	u, ok := p.Handle(1, 102, t0.Add(30*time.Minute))
+	if !ok || !u.HasRate || !near(u.Rate, 3000) {
+		t.Fatalf("%+v", u)
+	}
+}
+
+func TestGasRate(t *testing.T) {
+	t.Parallel()
+	p := newP()
+	p.Handle(2, 1000, t0)
+	p.Handle(2, 1001, t0.Add(time.Minute))
+	// 0.01 CCF = 1 ft3 in 60 s = 60 ft3/h
+	u, _ := p.Handle(2, 1002, t0.Add(2*time.Minute))
+	if !u.HasRate || !near(u.Rate, 60) {
+		t.Fatalf("%+v", u)
+	}
+	if RateUnit(gas) != "ft³/h" || RateUnit(elec) != "W" {
+		t.Fatal("units")
+	}
+}
+
+func TestDecay(t *testing.T) {
+	t.Parallel()
+	p := newP()
+	p.Handle(1, 100, t0)
+	p.Handle(1, 101, t0.Add(time.Minute))
+	last := t0.Add(21 * time.Minute)
+	u, _ := p.Handle(1, 102, last) // 1 kWh / 20min = 3000 W
+	if !near(u.Rate, 3000) {
+		t.Fatalf("%+v", u)
+	}
+	// 10 min after tick: bound = 3.6e6/600 = 6000 W > 3000 -> no decay
+	if got := p.Tick(last.Add(10 * time.Minute)); len(got) != 0 {
+		t.Fatalf("unexpected decay %+v", got)
+	}
+	// 1h after tick: bound = 1000 W < 3000
+	got := p.Tick(last.Add(time.Hour))
+	if len(got) != 1 || got[0].Kind != KindDecay || !near(got[0].Rate, 1000) || got[0].Raw != 102 {
+		t.Fatalf("%+v", got)
+	}
+	// rate-limited to once per PublishEvery
+	if got := p.Tick(last.Add(time.Hour + 30*time.Second)); len(got) != 0 {
+		t.Fatal("decay not rate limited")
+	}
+	got = p.Tick(last.Add(2 * time.Hour))
+	if len(got) != 1 || !near(got[0].Rate, 500) {
+		t.Fatalf("%+v", got)
+	}
+}

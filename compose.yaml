@@ -1,0 +1,26 @@
+# The mux port (1234) is intentionally NOT published; other containers join the
+# internal network and use rtl-amr:1234 (e.g. Winnow: RTL_TCP_SERVER=rtl-amr:1234).
+services:
+  rtl-amr:
+    image: ghcr.io/metril/rtl-amr:latest
+    container_name: rtl-amr
+    restart: unless-stopped
+    env_file: .env
+    devices:
+      - /dev/bus/usb:/dev/bus/usb
+    # The USB node is owned by group plugdev (name resolved inside the image) or
+    # by a host gid; pick whichever matches `ls -ln /dev/bus/usb/*/*` on the host.
+    group_add:
+      - plugdev
+    networks: [rtl-amr]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  rtl-amr:
+    name: rtl-amr
+    internal: true
