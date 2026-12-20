@@ -97,5 +97,5 @@ Tests need no hardware or network. Update MQTT golden files with `go test ./inte
 
 ## Notes
 
-- `rtlamr` is AGPL-3.0; the combined binary/image is therefore subject to AGPL terms when distributed.
+- rtl-amr is proprietary software (see `LICENSE`). It uses the third-party `rtlamr` decoder library (AGPL-3.0).
 - Counters are 24-bit; rollover (16,777,215 -> 0) is treated as a regression and rejected.
