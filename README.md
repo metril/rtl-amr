@@ -76,7 +76,7 @@ VictoriaMetrics: measurement `rtl_amr`, tags `meter_id,name,type,host`, fields `
 
 | Action | Topic | Retain / QoS |
 |---|---|---|
-| publish | `homeassistant/sensor/rtl_amr_+/+/config` | retain, QoS <= 1 |
+| publish | `homeassistant/sensor/rtl_amr/+/config` | retain, QoS <= 1 |
 | publish | `rtl_amr/#` | retain, QoS <= 1 |
 | subscribe | `homeassistant/status` | QoS <= 1 |
 | subscribe | `rtl_amr/#` | QoS <= 1 |

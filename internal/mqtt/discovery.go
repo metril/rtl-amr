@@ -23,7 +23,7 @@ func (t Topics) State(id uint32) string {
 func (t Topics) StateWildcard() string { return t.Prefix + "/+/state" }
 func (t Topics) HAStatus() string      { return t.Discovery + "/status" }
 func (t Topics) Config(id uint32, object string) string {
-	return fmt.Sprintf("%s/sensor/rtl_amr_%d/%s/config", t.Discovery, id, object)
+	return fmt.Sprintf("%s/sensor/rtl_amr/%d_%s/config", t.Discovery, id, object)
 }
 
 // ParseStateTopic extracts the meter id from "<prefix>/<id>/state".

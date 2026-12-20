@@ -6,6 +6,8 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -59,6 +61,7 @@ func TestDiscoveryGolden(t *testing.T) {
 					break
 				}
 			}
+			obj = strings.TrimPrefix(obj, strconv.FormatUint(uint64(m.ID), 10)+"_")
 			golden(t, name+"_"+obj+".json", d.Payload)
 		}
 		if len(msgs) != 3 {
@@ -69,7 +72,7 @@ func TestDiscoveryGolden(t *testing.T) {
 
 func TestTopics(t *testing.T) {
 	t.Parallel()
-	if got := topics.Config(5, "energy"); got != "homeassistant/sensor/rtl_amr_5/energy/config" {
+	if got := topics.Config(5, "energy"); got != "homeassistant/sensor/rtl_amr/5_energy/config" {
 		t.Fatal(got)
 	}
 	if topics.State(5) != "rtl_amr/5/state" || topics.Availability() != "rtl_amr/availability" || topics.HAStatus() != "homeassistant/status" {
