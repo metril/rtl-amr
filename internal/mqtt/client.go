@@ -34,6 +34,7 @@ type Client struct {
 	mu     sync.Mutex
 	cm     *autopaho.ConnectionManager
 	latest map[uint32]pipeline.Update
+	gate   *seedGate
 }
 
 // New creates a Client. onSeed is called (from a paho goroutine) with retained totals.
@@ -44,6 +45,7 @@ func New(log *slog.Logger, cfg config.MQTT, meters []config.Meter, hostname stri
 		in:       make(chan pipeline.Update, 128),
 		clientID: "rtl-amr-" + hostname,
 		latest:   map[uint32]pipeline.Update{},
+		gate:     newSeedGate(meters),
 	}
 }
 
@@ -102,7 +104,7 @@ func (c *Client) Run(ctx context.Context) error {
 		SessionExpiryInterval:         0,
 		ConnectUsername:               c.cfg.User,
 		ConnectPassword:               []byte(c.cfg.Password),
-		ConnectRetryDelay:             5 * time.Second,
+		ReconnectBackoff:              func(int) time.Duration { return 5 * time.Second },
 		WillMessage:                   &paho.WillMessage{Topic: c.topics.Availability(), Payload: []byte("offline"), QoS: 1, Retain: true},
 		OnConnectionUp: func(cm *autopaho.ConnectionManager, _ *paho.Connack) {
 			c.log.Info("mqtt connected", "broker", u.Host)
@@ -144,41 +146,81 @@ func (c *Client) publish(ctx context.Context, cm *autopaho.ConnectionManager, to
 }
 
 func (c *Client) handle(ctx context.Context, cm *autopaho.ConnectionManager, u pipeline.Update) {
-	if !c.guard.Allow(u.Meter.ID, u.Total) {
-		c.log.Warn("publish suppressed: total below retained", "meter", u.Meter.ID, "total", u.Total)
-		return
+	if u.Rebased {
+		c.guard.Reset(u.Meter.ID, u.Total)
 	}
 	c.mu.Lock()
 	c.latest[u.Meter.ID] = u
 	c.mu.Unlock()
+	if !c.gate.IsOpen() { // retained state not seeded yet; onUp flushes latest
+		return
+	}
 	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := cm.AwaitConnection(pctx); err != nil {
 		c.log.Debug("mqtt offline, state kept for next connect", "meter", u.Meter.ID)
 		return
 	}
-	if err := c.publish(pctx, cm, c.topics.State(u.Meter.ID), StatePayload(u), true); err != nil {
+	c.publishState(pctx, cm, u)
+}
+
+// publishState re-checks the monotonic guard immediately before publishing.
+func (c *Client) publishState(ctx context.Context, cm *autopaho.ConnectionManager, u pipeline.Update) {
+	if !c.guard.Allow(u.Meter.ID, u.Total) {
+		c.log.Warn("publish suppressed: total below retained", "meter", u.Meter.ID, "total", u.Total)
+		return
+	}
+	if err := c.publish(ctx, cm, c.topics.State(u.Meter.ID), StatePayload(u), true); err != nil {
 		c.log.Warn("mqtt publish failed", "meter", u.Meter.ID, "err", err)
 		return
 	}
 	c.guard.Observe(u.Meter.ID, u.Total)
 }
 
+func (c *Client) subscribeRetry(ctx context.Context, cm *autopaho.ConnectionManager) bool {
+	backoff := time.Second
+	for attempt := 1; attempt <= 6; attempt++ {
+		sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		_, err := cm.Subscribe(sctx, &paho.Subscribe{Subscriptions: []paho.SubscribeOptions{
+			{Topic: c.topics.StateWildcard(), QoS: 1},
+			{Topic: c.topics.HAStatus(), QoS: 1},
+		}})
+		cancel()
+		if err == nil {
+			return true
+		}
+		c.log.Warn("mqtt subscribe failed, retrying", "attempt", attempt, "err", err, "in", backoff)
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+	}
+	return false
+}
+
 func (c *Client) onUp(ctx context.Context, cm *autopaho.ConnectionManager) {
 	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	// Subscribe first so retained state seeds the monotonic guard.
-	if _, err := cm.Subscribe(pctx, &paho.Subscribe{Subscriptions: []paho.SubscribeOptions{
-		{Topic: c.topics.StateWildcard(), QoS: 1},
-		{Topic: c.topics.HAStatus(), QoS: 1},
-	}}); err != nil {
-		c.log.Warn("mqtt subscribe failed", "err", err)
-		return
-	}
+	// Availability and discovery do not depend on the subscription.
 	if err := c.publish(pctx, cm, c.topics.Availability(), []byte("online"), true); err != nil {
 		c.log.Warn("availability publish failed", "err", err)
 	}
 	c.publishDiscovery(pctx, cm)
+
+	// Subscribe so retained state seeds the monotonic guard, then give the
+	// retained messages a short settle time before opening the publish gate.
+	if c.subscribeRetry(ctx, cm) {
+		deadline := time.Now().Add(2 * time.Second)
+		for !c.gate.IsOpen() && !c.gate.AllSeen() && time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+		}
+	} else {
+		c.log.Error("could not subscribe to retained state; monotonic guard not seeded")
+	}
+	c.gate.Open()
+
 	c.mu.Lock()
 	pending := make([]pipeline.Update, 0, len(c.latest))
 	for _, u := range c.latest {
@@ -186,9 +228,7 @@ func (c *Client) onUp(ctx context.Context, cm *autopaho.ConnectionManager) {
 	}
 	c.mu.Unlock()
 	for _, u := range pending {
-		if c.guard.Allow(u.Meter.ID, u.Total) {
-			_ = c.publish(pctx, cm, c.topics.State(u.Meter.ID), StatePayload(u), true)
-		}
+		c.publishState(pctx, cm, u)
 	}
 }
 
@@ -221,7 +261,11 @@ func (c *Client) onMessage(pr paho.PublishReceived) (bool, error) {
 		}
 	default:
 		if id, ok := c.topics.ParseStateTopic(p.Topic); ok {
-			if total, ok := ParseState(p.Payload); ok && c.guard.Seed(id, total) {
+			if total, ok := ParseState(p.Payload); ok {
+				c.gate.Seen(id)
+				if !c.guard.Seed(id, total) {
+					return true, nil
+				}
 				c.log.Info("seeded from retained state", "meter", id, "total", total)
 				if c.onSeed != nil {
 					c.onSeed(id, total)

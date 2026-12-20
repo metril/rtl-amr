@@ -102,3 +102,17 @@ func TestDecodeSynthetic(t *testing.T) {
 		}
 	}
 }
+
+func TestGapDiscardsPartialBlock(t *testing.T) {
+	t.Parallel()
+	d, _ := New(32, nil)
+	bs := d.BlockBytes()
+	pending, _ := d.feed(nil, make([]byte, bs-2), func(Reading) bool { return true })
+	if len(pending) != bs-2 {
+		t.Fatalf("pending=%d", len(pending))
+	}
+	pending, _ = d.feed(pending, []byte{}, func(Reading) bool { return true })
+	if len(pending) != 0 {
+		t.Fatal("gap must discard the partial block")
+	}
+}

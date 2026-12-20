@@ -175,3 +175,62 @@ func TestSlowClientDropped(t *testing.T) {
 		t.Fatal("decoder subscriber received nothing")
 	}
 }
+
+func TestEvenChunksOnly(t *testing.T) {
+	t.Parallel()
+	m, f, _ := start(t, 64)
+	ch, cancel := m.Subscribe(true)
+	defer cancel()
+	up := <-f.conn
+	go func() {
+		for i := 0; i < 5; i++ { // odd-sized writes
+			_, _ = up.Write(make([]byte, 7))
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	total := 0
+	deadline := time.After(10 * time.Second)
+	for total < 34 {
+		select {
+		case b := <-ch:
+			if len(b)%2 != 0 {
+				t.Fatalf("odd chunk len %d", len(b))
+			}
+			total += len(b)
+		case <-deadline:
+			t.Fatalf("got %d bytes", total)
+		}
+	}
+}
+
+func TestGapMarkerAfterDrop(t *testing.T) {
+	t.Parallel()
+	m := New(quiet(), 1) // priority queue = 4
+	ch, cancel := m.Subscribe(true)
+	defer cancel()
+	for i := 0; i < 6; i++ {
+		m.broadcast([]byte{1, 2})
+	}
+	for i := 0; i < 4; i++ {
+		if b := <-ch; len(b) != 2 {
+			t.Fatal("expected data")
+		}
+	}
+	m.broadcast([]byte{3, 4})
+	if b := <-ch; len(b) != 0 {
+		t.Fatalf("expected gap marker first, got %v", b)
+	}
+	if b := <-ch; len(b) != 2 || b[0] != 3 {
+		t.Fatalf("expected data after gap, got %v", b)
+	}
+}
+
+func TestNonPriorityInProcessOverflowNoPanic(t *testing.T) {
+	t.Parallel()
+	m := New(quiet(), 1)
+	_, cancel := m.Subscribe(false)
+	defer cancel()
+	for i := 0; i < 5; i++ {
+		m.broadcast([]byte{1, 2})
+	}
+}

@@ -21,5 +21,5 @@
   "state_topic": "rtl_amr/12345678/state",
   "unique_id": "rtl_amr_12345678_power",
   "unit_of_measurement": "W",
-  "value_template": "{{ value_json.rate if value_json.rate is defined else 'unknown' }}"
+  "value_template": "{{ value_json.rate if value_json.rate is defined else None }}"
 }

@@ -78,6 +78,12 @@ func (s *Supervisor) runOnce(ctx context.Context) {
 	}()
 	defer pw.Close()
 
+	// Discard a stale restart request (e.g. watchdog fired while we were
+	// backing off) so a fresh process is not killed immediately.
+	select {
+	case <-s.restart:
+	default:
+	}
 	if err := cmd.Start(); err != nil {
 		s.Log.Error("start failed", "path", s.Path, "err", err)
 		return
@@ -92,9 +98,13 @@ func (s *Supervisor) runOnce(ctx context.Context) {
 	case <-s.restart:
 		s.Log.Warn("restart requested")
 		cancel()
-		<-done
+		if err := <-done; err != nil {
+			s.Log.Debug("process stopped", "err", err)
+		}
 	case <-ctx.Done():
-		<-done
+		if err := <-done; err != nil {
+			s.Log.Debug("process stopped", "err", err)
+		}
 	}
 }
 

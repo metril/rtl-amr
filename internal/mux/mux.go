@@ -48,6 +48,7 @@ type sub struct {
 	ch       chan []byte
 	priority bool
 	conn     net.Conn // nil for in-process subscribers
+	gap      bool     // a chunk was discarded; signal before the next one
 }
 
 // Mux owns the upstream connection and the client fan-out.
@@ -141,18 +142,43 @@ func (m *Mux) remove(s *sub) {
 	}
 }
 
+// A gap is the zero-length chunk delivered to in-process subscribers to signal
+// that data was lost or the stream restarted: reset any partial buffers.
+
+// trySend delivers chunk without blocking; false means the buffer is full.
+// Callers hold m.mu. A pending gap marker is delivered first.
+func trySend(s *sub, chunk []byte) bool {
+	if s.gap {
+		select {
+		case s.ch <- []byte{}:
+			s.gap = false
+		default:
+			return false
+		}
+	}
+	select {
+	case s.ch <- chunk:
+		return true
+	default:
+		return false
+	}
+}
+
 func (m *Mux) broadcast(chunk []byte) {
 	var victims []*sub
 	m.mu.Lock()
 	for s := range m.subs {
-		select {
-		case s.ch <- chunk:
-		default:
-			if s.priority {
-				m.log.Warn("decoder subscriber behind, discarding chunk")
-			} else {
-				victims = append(victims, s)
-			}
+		if trySend(s, chunk) {
+			continue
+		}
+		switch {
+		case s.priority:
+			s.gap = true
+			m.log.Warn("decoder subscriber behind, discarding chunk")
+		case s.conn != nil:
+			victims = append(victims, s)
+		default: // non-priority in-process subscriber: just lose the chunk
+			s.gap = true
 		}
 	}
 	m.mu.Unlock()
@@ -161,6 +187,18 @@ func (m *Mux) broadcast(chunk []byte) {
 		m.log.Warn("dropping slow client", "remote", s.conn.RemoteAddr().String())
 		m.remove(s)
 	}
+}
+
+// markGap tells in-process subscribers the stream was interrupted.
+func (m *Mux) markGap() {
+	m.mu.Lock()
+	for s := range m.subs {
+		if s.conn == nil {
+			s.gap = true
+			trySend(s, []byte{}) // delivers the marker if there is room
+		}
+	}
+	m.mu.Unlock()
 }
 
 // Send writes an owner command upstream.
@@ -241,12 +279,30 @@ func (m *Mux) runOnce(ctx context.Context, addr string, init []Command) error {
 		}
 	}
 
+	// New stream: any partial decoder state is stale.
+	m.markGap()
+	// IQ samples are byte pairs; only ever broadcast even-length chunks.
+	var carry byte
+	odd := false
 	for {
-		buf := make([]byte, chunkSize)
-		n, err := conn.Read(buf)
+		buf := make([]byte, chunkSize+1)
+		off := 0
+		if odd {
+			buf[0], off = carry, 1
+		}
+		n, err := conn.Read(buf[off : off+chunkSize])
+		total := off + n
+		if total%2 == 1 {
+			carry, odd = buf[total-1], true
+			total--
+		} else {
+			odd = false
+		}
 		if n > 0 {
 			m.lastData.Store(time.Now().UnixNano())
-			m.broadcast(buf[:n])
+		}
+		if total > 0 {
+			m.broadcast(buf[:total])
 		}
 		if err != nil {
 			return err
@@ -307,6 +363,9 @@ func (m *Mux) serveClient(ctx context.Context, conn net.Conn) {
 		return
 	}
 	for chunk := range s.ch {
+		if len(chunk) == 0 {
+			continue
+		}
 		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		if _, err := conn.Write(chunk); err != nil {
 			return

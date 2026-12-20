@@ -70,11 +70,37 @@ func (d *Decoder) Process(block []byte, now time.Time) []Reading {
 	return out
 }
 
+// feed appends chunk to pending, decodes every complete block and returns the
+// remaining partial block. An empty chunk is a gap marker and discards pending.
+func (d *Decoder) feed(pending, chunk []byte, emit func(Reading) bool) ([]byte, bool) {
+	if len(chunk) == 0 {
+		return pending[:0], true
+	}
+	bs := d.BlockBytes()
+	pending = append(pending, chunk...)
+	for len(pending) >= bs {
+		for _, r := range d.Process(pending[:bs], time.Now()) {
+			if !emit(r) {
+				return pending, false
+			}
+		}
+		pending = pending[:copy(pending, pending[bs:])]
+	}
+	return pending, true
+}
+
 // Run re-blocks the byte stream from in and emits readings on out until in
 // closes or ctx ends.
 func (d *Decoder) Run(ctx context.Context, in <-chan []byte, out chan<- Reading) {
-	bs := d.BlockBytes()
-	pending := make([]byte, 0, bs*2)
+	pending := make([]byte, 0, d.BlockBytes()*2)
+	emit := func(r Reading) bool {
+		select {
+		case out <- r:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -83,16 +109,9 @@ func (d *Decoder) Run(ctx context.Context, in <-chan []byte, out chan<- Reading)
 			if !ok {
 				return
 			}
-			pending = append(pending, chunk...)
-			for len(pending) >= bs {
-				for _, r := range d.Process(pending[:bs], time.Now()) {
-					select {
-					case out <- r:
-					case <-ctx.Done():
-						return
-					}
-				}
-				pending = pending[:copy(pending, pending[bs:])]
+			var cont bool
+			if pending, cont = d.feed(pending, chunk, emit); !cont {
+				return
 			}
 		}
 	}

@@ -67,7 +67,7 @@ func Discovery(t Topics, m config.Meter) []DiscoveryMsg {
 			"origin":                map[string]any{"name": "rtl-amr"},
 		}
 	}
-	rateTmpl := "{{ value_json.rate if value_json.rate is defined else 'unknown' }}"
+	rateTmpl := "{{ value_json.rate if value_json.rate is defined else None }}"
 
 	var specs []struct {
 		object string
@@ -183,3 +183,52 @@ func (g *Guard) Allow(id uint32, total float64) bool {
 
 // Observe records a published total.
 func (g *Guard) Observe(id uint32, total float64) { g.Seed(id, total) }
+
+// Reset forces the floor to total (used when a sustained regression is accepted).
+func (g *Guard) Reset(id uint32, total float64) {
+	g.mu.Lock()
+	g.floor[id] = total
+	g.mu.Unlock()
+}
+
+// seedGate holds state publishes until retained state has had a chance to seed
+// the guard: it opens once every meter's retained state was seen, or when
+// Open is called (after a settle time).
+type seedGate struct {
+	mu   sync.Mutex
+	need map[uint32]bool
+	open bool
+}
+
+func newSeedGate(meters []config.Meter) *seedGate {
+	g := &seedGate{need: map[uint32]bool{}}
+	for _, m := range meters {
+		g.need[m.ID] = false
+	}
+	return g
+}
+
+// Seen records that retained state for id arrived.
+func (g *seedGate) Seen(id uint32) {
+	g.mu.Lock()
+	if _, ok := g.need[id]; ok {
+		g.need[id] = true
+	}
+	g.mu.Unlock()
+}
+
+// AllSeen reports whether every meter's retained state has arrived.
+func (g *seedGate) AllSeen() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, v := range g.need {
+		if !v {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *seedGate) Open() { g.mu.Lock(); g.open = true; g.mu.Unlock() }
+
+func (g *seedGate) IsOpen() bool { g.mu.Lock(); defer g.mu.Unlock(); return g.open }

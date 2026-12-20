@@ -127,3 +127,47 @@ func TestGuard(t *testing.T) {
 		t.Fatal("meters independent")
 	}
 }
+
+func TestTemplateFallbackIsNone(t *testing.T) {
+	t.Parallel()
+	for _, d := range Discovery(topics, config.Meter{ID: 1, Name: "x", Type: "electric", Multiplier: 1, Unit: "kWh"}) {
+		if bytes.Contains(d.Payload, []byte("'unknown'")) {
+			t.Fatalf("%s uses 'unknown' fallback", d.Topic)
+		}
+	}
+	got := Discovery(topics, config.Meter{ID: 1, Name: "x", Type: "electric", Multiplier: 1, Unit: "kWh"})[1].Payload
+	if !bytes.Contains(got, []byte("else None }}")) {
+		t.Fatalf("power template: %s", got)
+	}
+}
+
+func TestSeedGate(t *testing.T) {
+	t.Parallel()
+	g := newSeedGate([]config.Meter{{ID: 1}, {ID: 2}})
+	if g.IsOpen() || g.AllSeen() {
+		t.Fatal("must start closed")
+	}
+	g.Seen(1)
+	g.Seen(99) // unknown meters ignored
+	if g.AllSeen() {
+		t.Fatal("meter 2 not seen yet")
+	}
+	g.Seen(2)
+	if !g.AllSeen() || g.IsOpen() {
+		t.Fatal("AllSeen must not open the gate by itself")
+	}
+	g.Open()
+	if !g.IsOpen() {
+		t.Fatal("open")
+	}
+}
+
+func TestGuardResetAllowsLower(t *testing.T) {
+	t.Parallel()
+	g := NewGuard()
+	g.Seed(1, 1000)
+	g.Reset(1, 10)
+	if !g.Allow(1, 10) || g.Allow(1, 9) {
+		t.Fatal("reset")
+	}
+}

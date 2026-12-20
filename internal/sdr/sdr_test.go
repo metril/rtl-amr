@@ -84,3 +84,19 @@ func TestWatchQuietWhenFresh(t *testing.T) {
 		t.Fatal("fired unexpectedly")
 	}
 }
+
+func TestStaleRestartDrained(t *testing.T) {
+	t.Parallel()
+	s := NewSupervisor(quiet(), "/bin/sh", "-c", "exec sleep 30")
+	s.Restart() // queued before the process exists
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.Run(ctx)
+	for s.Starts() < 1 {
+		time.Sleep(2 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if s.Starts() != 1 {
+		t.Fatalf("stale restart killed fresh process: starts=%d", s.Starts())
+	}
+}
