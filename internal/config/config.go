@@ -191,6 +191,14 @@ func Load(getenv func(string) string) (*Config, error) {
 	return c, nil
 }
 
+// units maps each meter type's accepted spellings (lower case) to the one Home
+// Assistant expects.
+var units = map[string]map[string]string{
+	"electric": {"kwh": "kWh"},
+	"gas":      {"ccf": "CCF", "mcf": "MCF", "ft³": "ft³", "ft3": "ft³", "cf": "ft³", "m³": "m³", "m3": "m³"},
+	"water":    {"ccf": "CCF", "mcf": "MCF", "ft³": "ft³", "ft3": "ft³", "cf": "ft³", "m³": "m³", "m3": "m³", "gal": "gal", "l": "L"},
+}
+
 var meterFields = []string{"ID", "NAME", "TYPE", "MULTIPLIER", "UNIT", "MAX_DELTA"}
 
 func (l *loader) meters() []Meter {
@@ -232,6 +240,13 @@ func (l *loader) meters() []Meter {
 		}
 		m.Name = l.str(key("NAME"), "Meter "+idStr)
 		m.Unit = l.str(key("UNIT"), defUnit)
+		if defUnit != "" { // unknown types are already reported
+			if u, ok := units[m.Type][strings.ToLower(m.Unit)]; ok {
+				m.Unit = u
+			} else {
+				l.errf("%s=%q: unsupported for a %s meter", key("UNIT"), m.Unit, m.Type)
+			}
+		}
 		m.Multiplier = defMult
 		if s := l.str(key("MULTIPLIER"), ""); s != "" {
 			f, err := strconv.ParseFloat(s, 64)

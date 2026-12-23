@@ -78,3 +78,26 @@ func TestErrorsAggregated(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestUnits(t *testing.T) {
+	t.Parallel()
+	load := func(typ, unit string) (*Config, error) {
+		return Load(env(map[string]string{"METER_1_ID": "12345678", "METER_1_TYPE": typ, "METER_1_UNIT": unit}))
+	}
+	for _, tc := range []struct{ typ, in, want string }{
+		{"electric", "kwh", "kWh"},
+		{"gas", "ccf", "CCF"}, {"gas", "mcf", "MCF"}, {"gas", "ft³", "ft³"}, {"gas", "FT3", "ft³"},
+		{"gas", "CF", "ft³"}, {"gas", "m3", "m³"}, {"gas", "M³", "m³"},
+		{"water", "CCF", "CCF"}, {"water", "cf", "ft³"}, {"water", "m3", "m³"}, {"water", "GAL", "gal"}, {"water", "l", "L"},
+	} {
+		c, err := load(tc.typ, tc.in)
+		if err != nil || c.Meters[0].Unit != tc.want {
+			t.Errorf("%s %q: %v", tc.typ, tc.in, err)
+		}
+	}
+	for _, tc := range [][2]string{{"electric", "Wh"}, {"electric", "CCF"}, {"gas", "gal"}, {"gas", "L"}, {"gas", "therm"}, {"water", "kWh"}} {
+		if _, err := load(tc[0], tc[1]); err == nil || !strings.Contains(err.Error(), "METER_1_UNIT") {
+			t.Errorf("%s %q accepted: %v", tc[0], tc[1], err)
+		}
+	}
+}
