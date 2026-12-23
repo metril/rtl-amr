@@ -42,7 +42,7 @@ Blacklist the kernel `dvb_usb_rtl28xxu` module on the host so it does not claim 
 | `METER_n_NAME` | `Meter <id>` | HA device name |
 | `METER_n_TYPE` | `electric` | `electric` / `gas` / `water` |
 | `METER_n_MULTIPLIER` | 1 (electric), 0.01 (gas) | raw count -> unit |
-| `METER_n_UNIT` | kWh / CCF / gal | gas rate is converted to ft³/h (CCF, MCF, m3, CF) |
+| `METER_n_UNIT` | kWh / CCF / gal | electric: kWh; gas: CCF, MCF, ft³ (ft3, CF), m³ (m3); water: the gas units, gal, L. Case-insensitive, anything else fails startup |
 | `METER_n_MAX_DELTA` | 100 / 1000 / 1000 | max plausible raw-count jump between readings |
 | `MQTT_HOST` | empty = disabled | |
 | `MQTT_PORT` | 8883 | |
@@ -69,7 +69,9 @@ Blacklist the kernel `dvb_usb_rtl28xxu` module on the host so it does not claim 
 Invalid configuration fails at startup with all errors listed.
 
 Home Assistant entities per meter (one device): electric = Energy (kWh, `total_increasing`), Power (W),
-Last seen; gas = Gas (unit from `METER_n_UNIT`, `total_increasing`), Flow (ft³/h), Last seen.
+Last seen; gas = Gas (unit from `METER_n_UNIT`, `total_increasing`), Flow (ft³/min), Last seen; water = Water
+(unit from `METER_n_UNIT`, `total_increasing`), Flow (gal/h, L/h or m³/h; ft³/min for ft³, CCF and MCF), Last seen.
+The state topic and VictoriaMetrics keep the rate per hour (gas: ft³/h).
 VictoriaMetrics: measurement `rtl_amr`, tags `meter_id,name,type,host`, fields `total,raw,rate`.
 
 ## EMQX ACL (user `rtl-amr`)
@@ -98,4 +100,8 @@ Tests need no hardware or network. Update MQTT golden files with `go test ./inte
 ## Notes
 
 - rtl-amr is proprietary software (see `LICENSE`). It uses the third-party `rtlamr` decoder library (AGPL-3.0).
-- Counters are 24-bit; rollover (16,777,215 -> 0) is treated as a regression and rejected.
+- Counters are 24-bit; a rollover (16,777,215 -> 0) is detected and the total keeps rising.
+- Flow and Power fall towards zero after usage stops but never reach it, because the meter reports only whole
+  counts. Totals and costs are unaffected. With the default gas multiplier, Flow is at most 0.10 ft³/min after
+  10 min, 0.02 after 1 h, and shows 0.00 after about 3.5 h. Use a threshold such as > 0.2 ft³/min for "gas is
+  running", and treat Power as an average over the last kWh.

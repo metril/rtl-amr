@@ -4,6 +4,8 @@ services:
   rtl-amr:
     image: ghcr.io/metril/rtl-amr:latest
     container_name: rtl-amr
+    # Fixed, so recreating the container does not start new VictoriaMetrics series.
+    hostname: rtl-amr
     restart: unless-stopped
     env_file: .env
     devices:
