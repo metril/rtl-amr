@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.2](https://github.com/metril/rtl-amr/compare/v1.0.1...v1.0.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **release:** label release images with their version instead of edge ([4c04d0b](https://github.com/metril/rtl-amr/commit/4c04d0b8b3f6263c36ba8d9e34a9b673876510c7))
+
 ## [1.0.1](https://github.com/metril/rtl-amr/compare/v1.0.0...v1.0.1) (2026-12-23)
 
 
