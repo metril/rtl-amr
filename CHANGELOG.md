@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.0.1](https://github.com/metril/rtl-amr/compare/v1.0.0...v1.0.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **config:** normalise meter units and reject ones Home Assistant does not accept ([93fb90f](https://github.com/metril/rtl-amr/commit/93fb90fd2c4d255e01b5ec8a6f32122e9aef2252))
+* **mqtt:** publish flow in units Home Assistant accepts, mark sensors offline on stop, ignore stale totals after a reset ([69201dd](https://github.com/metril/rtl-amr/commit/69201ddc183f3f80ce2c338681765bc855cdc42e))
+* **pipeline:** decay the rate on unchanged readings so it cannot stick after usage stops ([40e936a](https://github.com/metril/rtl-amr/commit/40e936a5d8ed65b82008b10d7e14c8ebdc6d30d4))
+
 ## 1.0.0 (2026-12-20)
 
 
