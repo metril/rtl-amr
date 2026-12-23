@@ -5,7 +5,6 @@ package pipeline
 import (
 	"log/slog"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/metril/rtl-amr/internal/config"
@@ -47,17 +46,17 @@ func RateUnit(m config.Meter) string {
 	return m.Unit + "/h"
 }
 
-// ft3PerUnit converts a gas volume unit to cubic feet.
+// ft3PerUnit converts a gas unit (as normalised by config) to cubic feet.
 func ft3PerUnit(unit string) float64 {
-	switch strings.ToLower(unit) {
-	case "ccf":
+	switch unit {
+	case "CCF":
 		return 100
-	case "mcf":
+	case "MCF":
 		return 1000
-	case "m3", "m³":
+	case "m³":
 		return 35.3147
 	}
-	return 1 // CF / ft3 / ft³
+	return 1 // ft³
 }
 
 // RateOf converts a volume/energy delta (in meter units) over secs into the
@@ -184,7 +183,12 @@ func (p *Pipeline) Handle(id, raw uint32, now time.Time) (Update, bool) {
 	if s.have && eff == ref {
 		s.pendN = 0
 		if now.Sub(s.lastPub) >= p.PublishEvery {
-			return p.update(m, s, KindSeen, now), true
+			// This resets the timer Tick waits on, so decay here too.
+			k := KindSeen
+			if decay(m, s, now) {
+				k = KindDecay
+			}
+			return p.update(m, s, k, now), true
 		}
 		return Update{}, false
 	}
@@ -221,6 +225,20 @@ func (p *Pipeline) Handle(id, raw uint32, now time.Time) (Update, bool) {
 	return p.update(m, s, KindReading, now), true
 }
 
+// decay lowers the rate to its bound, one count over the time since the last
+// counter tick, and reports whether it did.
+func decay(m config.Meter, s *state, now time.Time) bool {
+	if !s.hasRate {
+		return false
+	}
+	bound := RateOf(m, m.Multiplier, now.Sub(s.lastChange).Seconds())
+	if math.IsNaN(bound) || bound >= s.rate {
+		return false
+	}
+	s.rate = bound
+	return true
+}
+
 // Tick emits decayed-rate updates for meters that have gone without a counter
 // tick: the rate cannot exceed one count over the elapsed time. Once a meter
 // has been silent longer than SilenceAfter the rate is cleared instead.
@@ -236,11 +254,9 @@ func (p *Pipeline) Tick(now time.Time) []Update {
 			out = append(out, p.update(m, s, KindDecay, now))
 			continue
 		}
-		bound := RateOf(m, m.Multiplier, now.Sub(s.lastChange).Seconds())
-		if math.IsNaN(bound) || bound >= s.rate {
+		if !decay(m, s, now) {
 			continue
 		}
-		s.rate = bound
 		out = append(out, p.update(m, s, KindDecay, now))
 	}
 	return out

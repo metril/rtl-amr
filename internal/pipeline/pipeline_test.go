@@ -244,3 +244,42 @@ func TestCounterWrap(t *testing.T) {
 		t.Fatalf("restart after wrap: %+v %v", u, ok)
 	}
 }
+
+// Heartbeats share the publish timer with Tick and must not keep an old rate alive.
+func TestUnchangedReadingsDecayRate(t *testing.T) {
+	t.Parallel()
+	for _, every := range []time.Duration{5, 15, 30, 60} {
+		every *= time.Second
+		p := newP()
+		p.Handle(2, 1000, t0)
+		p.Handle(2, 1001, t0.Add(18*time.Second))
+		last := t0.Add(36 * time.Second)
+		p.Handle(2, 1002, last) // 1 ft3 in 18 s = 200 ft3/h
+		var rate float64
+		check := func(u Update) {
+			rate = u.Rate
+			if bound := RateOf(gas, gas.Multiplier, u.Now.Sub(last).Seconds()); u.Rate > bound+1e-9 {
+				t.Fatalf("every %s: %v after %s, bound %v", every, u.Rate, u.Now.Sub(last), bound)
+			}
+		}
+		for d := time.Second; d <= time.Hour; d += time.Second {
+			now := last.Add(d)
+			if d%every == 0 {
+				if u, ok := p.Handle(2, 1002, now); ok {
+					if !u.At.Equal(now) {
+						t.Fatalf("At must be last heard: %+v", u)
+					}
+					check(u)
+				}
+			}
+			if d%(10*time.Second) == 0 {
+				for _, u := range p.Tick(now) {
+					check(u)
+				}
+			}
+		}
+		if rate > 1.1 {
+			t.Fatalf("every %s: rate %v after 1h", every, rate)
+		}
+	}
+}
