@@ -19,7 +19,8 @@
   "payload_not_available": "offline",
   "state_class": "measurement",
   "state_topic": "rtl_amr/87654321/state",
+  "suggested_display_precision": 2,
   "unique_id": "rtl_amr_87654321_flow",
-  "unit_of_measurement": "ft³/h",
-  "value_template": "{{ value_json.rate if value_json.rate is defined else None }}"
+  "unit_of_measurement": "ft³/min",
+  "value_template": "{{ (value_json.rate / 60) | round(4) if value_json.rate is defined else None }}"
 }

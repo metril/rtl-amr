@@ -67,8 +67,6 @@ func Discovery(t Topics, m config.Meter) []DiscoveryMsg {
 			"origin":                map[string]any{"name": "rtl-amr"},
 		}
 	}
-	rateTmpl := "{{ value_json.rate if value_json.rate is defined else None }}"
-
 	var specs []struct {
 		object string
 		cfg    map[string]any
@@ -88,25 +86,23 @@ func Discovery(t Topics, m config.Meter) []DiscoveryMsg {
 		add("energy", c)
 		p := base("power", "Power")
 		p["device_class"], p["state_class"], p["unit_of_measurement"] = "power", "measurement", "W"
-		p["value_template"], p["expire_after"] = rateTmpl, 3600
+		p["value_template"], p["expire_after"] = rateTemplate("value_json.rate"), 3600
 		add("power", p)
 	case "gas":
 		c := base("gas", "Gas")
 		c["device_class"], c["state_class"], c["unit_of_measurement"] = "gas", "total_increasing", m.Unit
-		c["value_template"] = "{{ value_json.total }}"
+		c["value_template"], c["suggested_display_precision"] = "{{ value_json.total }}", 2
 		add("gas", c)
 		f := base("flow", "Flow")
-		f["device_class"], f["state_class"], f["unit_of_measurement"] = "volume_flow_rate", "measurement", "ft³/h"
-		f["value_template"], f["expire_after"] = rateTmpl, 3600
+		setFlow(f, "ft³") // the gas rate is always ft³/h
 		add("flow", f)
 	default: // water
 		c := base("water", "Water")
 		c["device_class"], c["state_class"], c["unit_of_measurement"] = "water", "total_increasing", m.Unit
-		c["value_template"] = "{{ value_json.total }}"
+		c["value_template"], c["suggested_display_precision"] = "{{ value_json.total }}", 2
 		add("water", c)
 		f := base("flow", "Flow")
-		f["state_class"], f["unit_of_measurement"] = "measurement", m.Unit+"/h"
-		f["value_template"], f["expire_after"] = rateTmpl, 3600
+		setFlow(f, m.Unit)
 		add("flow", f)
 	}
 	ls := base("last_seen", "Last seen")
@@ -120,6 +116,30 @@ func Discovery(t Topics, m config.Meter) []DiscoveryMsg {
 		out = append(out, DiscoveryMsg{Topic: t.Config(m.ID, s.object), Payload: b})
 	}
 	return out
+}
+
+// rateTemplate renders expr, or None while the state carries no rate.
+func rateTemplate(expr string) string {
+	return "{{ " + expr + " if value_json.rate is defined else None }}"
+}
+
+// setFlow fills in a volume flow sensor for a rate published in <unit>/h.
+// HA has no per-hour cubic feet unit, so those are converted to ft³/min.
+func setFlow(f map[string]any, unit string) {
+	f["device_class"], f["state_class"], f["expire_after"] = "volume_flow_rate", "measurement", 3600
+	expr := "value_json.rate"
+	switch unit {
+	case "CCF":
+		expr += " * 100"
+	case "MCF":
+		expr += " * 1000"
+	case "ft³":
+	default:
+		f["unit_of_measurement"], f["value_template"] = unit+"/h", rateTemplate(expr)
+		return
+	}
+	f["unit_of_measurement"], f["value_template"] = "ft³/min", rateTemplate("("+expr+" / 60) | round(4)")
+	f["suggested_display_precision"] = 2
 }
 
 // statePayload is the retained JSON on <prefix>/<id>/state.
@@ -157,17 +177,19 @@ func ParseState(b []byte) (float64, bool) {
 // Guard enforces the monotonic rule: never publish a total lower than the
 // highest total seen (retained on the broker or published by us).
 type Guard struct {
-	mu    sync.Mutex
-	floor map[uint32]float64
+	mu      sync.Mutex
+	floor   map[uint32]float64
+	rebased map[uint32]bool // reset meters: retained totals are stale
 }
 
-func NewGuard() *Guard { return &Guard{floor: map[uint32]float64{}} }
+func NewGuard() *Guard { return &Guard{floor: map[uint32]float64{}, rebased: map[uint32]bool{}} }
 
-// Seed raises the floor and reports whether it changed.
+// Seed raises the floor from a retained total and reports whether it changed.
+// It is ignored after a Reset: the broker may still hold the old, higher total.
 func (g *Guard) Seed(id uint32, total float64) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if total > g.floor[id] {
+	if !g.rebased[id] && total > g.floor[id] {
 		g.floor[id] = total
 		return true
 	}
@@ -182,12 +204,16 @@ func (g *Guard) Allow(id uint32, total float64) bool {
 }
 
 // Observe records a published total.
-func (g *Guard) Observe(id uint32, total float64) { g.Seed(id, total) }
+func (g *Guard) Observe(id uint32, total float64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.floor[id] = max(g.floor[id], total)
+}
 
 // Reset forces the floor to total (used when a sustained regression is accepted).
 func (g *Guard) Reset(id uint32, total float64) {
 	g.mu.Lock()
-	g.floor[id] = total
+	g.floor[id], g.rebased[id] = total, true
 	g.mu.Unlock()
 }
 
@@ -196,14 +222,15 @@ func (g *Guard) Reset(id uint32, total float64) {
 // Open is called (after a settle time).
 type seedGate struct {
 	mu   sync.Mutex
-	need map[uint32]bool
+	need map[uint32]bool // meters not yet seen
+	all  chan struct{}   // closed when need is empty
 	open bool
 }
 
 func newSeedGate(meters []config.Meter) *seedGate {
-	g := &seedGate{need: map[uint32]bool{}}
+	g := &seedGate{need: map[uint32]bool{}, all: make(chan struct{})}
 	for _, m := range meters {
-		g.need[m.ID] = false
+		g.need[m.ID] = true
 	}
 	return g
 }
@@ -211,23 +238,18 @@ func newSeedGate(meters []config.Meter) *seedGate {
 // Seen records that retained state for id arrived.
 func (g *seedGate) Seen(id uint32) {
 	g.mu.Lock()
-	if _, ok := g.need[id]; ok {
-		g.need[id] = true
+	defer g.mu.Unlock()
+	if !g.need[id] {
+		return
 	}
-	g.mu.Unlock()
+	delete(g.need, id)
+	if len(g.need) == 0 {
+		close(g.all)
+	}
 }
 
-// AllSeen reports whether every meter's retained state has arrived.
-func (g *seedGate) AllSeen() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	for _, v := range g.need {
-		if !v {
-			return false
-		}
-	}
-	return true
-}
+// All is closed once every meter's retained state has arrived.
+func (g *seedGate) All() <-chan struct{} { return g.all }
 
 func (g *seedGate) Open() { g.mu.Lock(); g.open = true; g.mu.Unlock() }
 

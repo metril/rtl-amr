@@ -35,6 +35,12 @@ type Client struct {
 	cm     *autopaho.ConnectionManager
 	latest map[uint32]pipeline.Update
 	gate   *seedGate
+
+	// Timings, fields so tests can shorten them.
+	opTimeout  time.Duration // budget for one batch of publishes
+	retryDelay time.Duration // first subscribe retry delay, doubled each time
+	settle     time.Duration // wait for retained state before publishing
+	reconnect  time.Duration
 }
 
 // New creates a Client. onSeed is called (from a paho goroutine) with retained totals.
@@ -46,6 +52,8 @@ func New(log *slog.Logger, cfg config.MQTT, meters []config.Meter, hostname stri
 		clientID: "rtl-amr-" + hostname,
 		latest:   map[uint32]pipeline.Update{},
 		gate:     newSeedGate(meters),
+
+		opTimeout: 15 * time.Second, retryDelay: time.Second, settle: 2 * time.Second, reconnect: 5 * time.Second,
 	}
 }
 
@@ -104,7 +112,7 @@ func (c *Client) Run(ctx context.Context) error {
 		SessionExpiryInterval:         0,
 		ConnectUsername:               c.cfg.User,
 		ConnectPassword:               []byte(c.cfg.Password),
-		ReconnectBackoff:              func(int) time.Duration { return 5 * time.Second },
+		ReconnectBackoff:              func(int) time.Duration { return c.reconnect },
 		WillMessage:                   &paho.WillMessage{Topic: c.topics.Availability(), Payload: []byte("offline"), QoS: 1, Retain: true},
 		OnConnectionUp: func(cm *autopaho.ConnectionManager, _ *paho.Connack) {
 			c.log.Info("mqtt connected", "broker", u.Host)
@@ -118,7 +126,8 @@ func (c *Client) Run(ctx context.Context) error {
 			OnServerDisconnect: func(d *paho.Disconnect) { c.log.Warn("mqtt server disconnect", "reason", d.ReasonCode) },
 		},
 	}
-	cm, err := autopaho.NewConnection(ctx, acfg)
+	// Outlive ctx so "offline" can still be published before Disconnect below.
+	cm, err := autopaho.NewConnection(context.WithoutCancel(ctx), acfg)
 	if err != nil {
 		return err
 	}
@@ -178,7 +187,7 @@ func (c *Client) publishState(ctx context.Context, cm *autopaho.ConnectionManage
 }
 
 func (c *Client) subscribeRetry(ctx context.Context, cm *autopaho.ConnectionManager) bool {
-	backoff := time.Second
+	backoff := c.retryDelay
 	for attempt := 1; attempt <= 6; attempt++ {
 		sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		_, err := cm.Subscribe(sctx, &paho.Subscribe{Subscriptions: []paho.SubscribeOptions{
@@ -201,25 +210,32 @@ func (c *Client) subscribeRetry(ctx context.Context, cm *autopaho.ConnectionMana
 }
 
 func (c *Client) onUp(ctx context.Context, cm *autopaho.ConnectionManager) {
-	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+	pctx, cancel := context.WithTimeout(ctx, c.opTimeout)
 	// Availability and discovery do not depend on the subscription.
 	if err := c.publish(pctx, cm, c.topics.Availability(), []byte("online"), true); err != nil {
 		c.log.Warn("availability publish failed", "err", err)
 	}
 	c.publishDiscovery(pctx, cm)
+	cancel()
 
 	// Subscribe so retained state seeds the monotonic guard, then give the
 	// retained messages a short settle time before opening the publish gate.
 	if c.subscribeRetry(ctx, cm) {
-		deadline := time.Now().Add(2 * time.Second)
-		for !c.gate.IsOpen() && !c.gate.AllSeen() && time.Now().Before(deadline) {
-			time.Sleep(50 * time.Millisecond)
+		if !c.gate.IsOpen() {
+			select {
+			case <-c.gate.All():
+			case <-time.After(c.settle):
+			case <-ctx.Done():
+			}
 		}
 	} else {
 		c.log.Error("could not subscribe to retained state; monotonic guard not seeded")
 	}
 	c.gate.Open()
+
+	// A fresh budget: subscribe retries can outlast the first one.
+	pctx, cancel = context.WithTimeout(ctx, c.opTimeout)
+	defer cancel()
 
 	c.mu.Lock()
 	pending := make([]pipeline.Update, 0, len(c.latest))

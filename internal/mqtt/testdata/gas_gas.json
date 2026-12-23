@@ -18,6 +18,7 @@
   "payload_not_available": "offline",
   "state_class": "total_increasing",
   "state_topic": "rtl_amr/87654321/state",
+  "suggested_display_precision": 2,
   "unique_id": "rtl_amr_87654321_gas",
   "unit_of_measurement": "CCF",
   "value_template": "{{ value_json.total }}"

@@ -6,6 +6,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -147,17 +148,24 @@ func TestTemplateFallbackIsNone(t *testing.T) {
 func TestSeedGate(t *testing.T) {
 	t.Parallel()
 	g := newSeedGate([]config.Meter{{ID: 1}, {ID: 2}})
-	if g.IsOpen() || g.AllSeen() {
-		t.Fatal("must start closed")
+	signalled := func() bool {
+		select {
+		case <-g.All():
+			return true
+		default:
+			return false
+		}
 	}
 	g.Seen(1)
+	g.Seen(1)
 	g.Seen(99) // unknown meters ignored
-	if g.AllSeen() {
+	if g.IsOpen() || signalled() {
 		t.Fatal("meter 2 not seen yet")
 	}
 	g.Seen(2)
-	if !g.AllSeen() || g.IsOpen() {
-		t.Fatal("AllSeen must not open the gate by itself")
+	g.Seen(2) // repeats must not panic
+	if !signalled() || g.IsOpen() {
+		t.Fatal("all seen must signal without opening the gate")
 	}
 	g.Open()
 	if !g.IsOpen() {
@@ -172,5 +180,97 @@ func TestGuardResetAllowsLower(t *testing.T) {
 	g.Reset(1, 10)
 	if !g.Allow(1, 10) || g.Allow(1, 9) {
 		t.Fatal("reset")
+	}
+}
+
+func TestGuardRebasedIgnoresSeed(t *testing.T) {
+	t.Parallel()
+	g := NewGuard()
+	g.Seed(1, 1000)
+	g.Reset(1, 5)
+	if g.Seed(1, 1000) || !g.Allow(1, 5) {
+		t.Fatal("old retained total must not raise a rebased floor")
+	}
+	g.Observe(1, 6)
+	if g.Allow(1, 5) {
+		t.Fatal("observe must raise a rebased floor")
+	}
+}
+
+// haUnits is Home Assistant's allowed units per device class.
+var haUnits = map[string][]string{
+	"volume_flow_rate": {"m³/h", "m³/min", "m³/s", "ft³/min", "L/h", "L/min", "L/s", "gal/h", "gal/min", "gal/d", "mL/s"},
+	"gas":              {"CCF", "ft³", "m³", "L", "MCF"},
+	"water":            {"CCF", "ft³", "m³", "gal", "L", "MCF"},
+	"energy":           {"kWh"},
+	"power":            {"W"},
+}
+
+func discoveryConfigs(t *testing.T, typ, unit string) map[string]map[string]any {
+	t.Helper()
+	out := map[string]map[string]any{}
+	for _, d := range Discovery(topics, config.Meter{ID: 1, Name: "x", Type: typ, Multiplier: 1, Unit: unit}) {
+		var c map[string]any
+		if err := json.Unmarshal(d.Payload, &c); err != nil {
+			t.Fatal(err)
+		}
+		out[c["name"].(string)] = c
+	}
+	return out
+}
+
+func TestDiscoveryUnitsAllowedByHA(t *testing.T) {
+	t.Parallel()
+	units := map[string][]string{
+		"electric": {"kWh"},
+		"gas":      {"CCF", "MCF", "ft³", "m³"},
+		"water":    {"CCF", "MCF", "ft³", "m³", "gal", "L"},
+	}
+	for typ, us := range units {
+		for _, u := range us {
+			for name, c := range discoveryConfigs(t, typ, u) {
+				got, ok := c["unit_of_measurement"].(string)
+				if !ok {
+					continue
+				}
+				class, _ := c["device_class"].(string)
+				if !slices.Contains(haUnits[class], got) {
+					t.Errorf("%s %s %s: unit %q not allowed for device_class %q", typ, u, name, got, class)
+				}
+			}
+		}
+	}
+}
+
+func TestFlowTemplates(t *testing.T) {
+	t.Parallel()
+	const tail = " | round(4) if value_json.rate is defined else None }}"
+	const same = "{{ value_json.rate if value_json.rate is defined else None }}"
+	for _, tc := range []struct{ typ, unit, wantUnit, wantTmpl string }{
+		{"gas", "CCF", "ft³/min", "{{ (value_json.rate / 60)" + tail},
+		{"gas", "m³", "ft³/min", "{{ (value_json.rate / 60)" + tail},
+		{"water", "ft³", "ft³/min", "{{ (value_json.rate / 60)" + tail},
+		{"water", "CCF", "ft³/min", "{{ (value_json.rate * 100 / 60)" + tail},
+		{"water", "MCF", "ft³/min", "{{ (value_json.rate * 1000 / 60)" + tail},
+		{"water", "gal", "gal/h", same},
+		{"water", "L", "L/h", same},
+		{"water", "m³", "m³/h", same},
+	} {
+		f := discoveryConfigs(t, tc.typ, tc.unit)["Flow"]
+		if f["unit_of_measurement"] != tc.wantUnit || f["value_template"] != tc.wantTmpl {
+			t.Errorf("%s %s: %v %v", tc.typ, tc.unit, f["unit_of_measurement"], f["value_template"])
+		}
+	}
+}
+
+func TestTotalPrecision(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]map[string]any{
+		"gas":   discoveryConfigs(t, "gas", "CCF")["Gas"],
+		"water": discoveryConfigs(t, "water", "gal")["Water"],
+	} {
+		if c["suggested_display_precision"] != 2.0 {
+			t.Errorf("%s: %v", name, c["suggested_display_precision"])
+		}
 	}
 }
