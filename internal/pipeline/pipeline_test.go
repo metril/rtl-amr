@@ -26,7 +26,7 @@ func TestFirstReadingAndMultiplier(t *testing.T) {
 	t.Parallel()
 	p := newP()
 	u, ok := p.Handle(2, 12345, t0)
-	if !ok || u.Kind != KindReading || !near(u.Total, 123.45) || u.HasRate {
+	if !ok || u.Kind != KindReading || !near(u.Total, 123.45) || !u.HasRate || u.Rate != 0 {
 		t.Fatalf("%+v %v", u, ok)
 	}
 	if _, ok := p.Handle(99, 1, t0); ok {
@@ -114,14 +114,167 @@ func TestGasRate(t *testing.T) {
 	t.Parallel()
 	p := newP()
 	p.Handle(2, 1000, t0)
-	p.Handle(2, 1001, t0.Add(time.Minute))
-	// 0.01 CCF = 1 ft3 in 60 s = 60 ft3/h
-	u, _ := p.Handle(2, 1002, t0.Add(2*time.Minute))
-	if !u.HasRate || !near(u.Rate, 60) {
+	// 2 ft3 per step: each one is 8 ft3/h over the 15 min window
+	u, _ := p.Handle(2, 1002, t0.Add(time.Minute))
+	if !u.HasRate || !near(u.Rate, 8) {
 		t.Fatalf("%+v", u)
+	}
+	second := t0.Add(time.Minute + 224*time.Second)
+	u, _ = p.Handle(2, 1004, second)
+	if !near(u.Rate, 16) {
+		t.Fatalf("%+v", u)
+	}
+	got := p.Tick(t0.Add(time.Minute + flowWindow))
+	if len(got) != 1 || got[0].Kind != KindDecay || !near(got[0].Rate, 8) {
+		t.Fatalf("first count must leave the window: %+v", got)
+	}
+	got = p.Tick(second.Add(flowWindow))
+	if len(got) != 1 || !got[0].HasRate || got[0].Rate != 0 || !got[0].At.Equal(second) {
+		t.Fatalf("%+v", got)
+	}
+	if got := p.Tick(second.Add(24 * time.Hour)); len(got) != 0 {
+		t.Fatalf("repeated emission: %+v", got)
 	}
 	if RateUnit(gas) != "ft³/h" || RateUnit(elec) != "W" {
 		t.Fatal("units")
+	}
+}
+
+// Flow integrated over time (held between publishes) equals the rise in Total.
+func TestGasFlowIntegratesToTotal(t *testing.T) {
+	t.Parallel()
+	p := newP()
+	p.SilenceAfter = 30 * time.Minute
+	var area, rate, total float64
+	var last time.Time
+	record := func(u Update) {
+		if !u.HasRate {
+			t.Fatalf("gas rate must always be known: %+v", u)
+		}
+		if !last.IsZero() {
+			area += rate * u.Now.Sub(last).Hours()
+		}
+		rate, total, last = u.Rate, u.Total, u.Now
+	}
+	raw := uint32(1000)
+	now := t0
+	run := func(d time.Duration, heard, count time.Duration) {
+		for e := time.Second; e <= d; e += time.Second {
+			now = now.Add(time.Second)
+			if count > 0 && e%count == 0 {
+				raw += 2
+			}
+			if heard > 0 && e%heard == 0 {
+				if u, ok := p.Handle(2, raw, now); ok {
+					record(u)
+				}
+			}
+			if e%(10*time.Second) == 0 {
+				for _, u := range p.Tick(now) {
+					record(u)
+				}
+			}
+		}
+	}
+	u, _ := p.Handle(2, raw, now)
+	record(u)
+	start := total
+	run(40*time.Minute, 7*time.Second, 224*time.Second) // burst
+	run(2*time.Hour, 45*time.Second, 0)
+	raw += 6 // used while unheard
+	run(18*time.Hour, 0, 0)
+	run(10*time.Minute, 13*time.Second, 3*time.Minute)
+	run(time.Hour, 0, 0)
+	rise := (total - start) * 100 // CCF to ft3
+	if rise <= 0 || math.Abs(area-rise) > 0.02*rise || rate != 0 {
+		t.Fatalf("integrated %v ft3, total rose %v ft3, final rate %v", area, rise, rate)
+	}
+}
+
+func TestGasZeroWhileHeard(t *testing.T) {
+	t.Parallel()
+	p := newP()
+	p.Handle(2, 1000, t0)
+	p.Handle(2, 1002, t0.Add(time.Second))
+	u, ok := p.Handle(2, 1002, t0.Add(time.Second+flowWindow))
+	if !ok || u.Kind != KindDecay || !u.HasRate || u.Rate != 0 {
+		t.Fatalf("%+v", u)
+	}
+	u, ok = p.Handle(2, 1002, t0.Add(18*time.Hour))
+	if !ok || u.Kind != KindSeen || !u.HasRate || u.Rate != 0 {
+		t.Fatalf("%+v", u)
+	}
+}
+
+// A heartbeat dropped by PublishEvery must not hide a count leaving the window.
+func TestGasSuppressedHeartbeat(t *testing.T) {
+	t.Parallel()
+	p := newP()
+	p.Handle(2, 1000, t0)
+	p.Handle(2, 1002, t0.Add(time.Second))
+	p.Handle(2, 1002, t0.Add(flowWindow-time.Second)) // published, rate still 8
+	now := t0.Add(flowWindow + 2*time.Second)
+	if _, ok := p.Handle(2, 1002, now); ok {
+		t.Fatal("heartbeat should be rate limited")
+	}
+	got := p.Tick(now)
+	if len(got) != 1 || got[0].Kind != KindDecay || got[0].Rate != 0 || !got[0].At.Equal(now) {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestGasFloorSeededDeltaCounts(t *testing.T) {
+	t.Parallel()
+	p := newP()
+	p.Seed(2, 10)
+	u, ok := p.Handle(2, 1002, t0)
+	if !ok || !u.HasRate || !near(u.Rate, 8) {
+		t.Fatalf("%+v %v", u, ok)
+	}
+}
+
+func TestGasJumpAndRebaseAddNoFlow(t *testing.T) {
+	t.Parallel()
+	p := newP()
+	p.Handle(2, 1000, t0)
+	p.Handle(2, 1002, t0.Add(time.Second))
+	var u Update
+	for i := 2; i <= 4; i++ {
+		u, _ = p.Handle(2, 9000, t0.Add(time.Duration(i)*time.Second))
+	}
+	if u.Raw != 9000 || !u.HasRate || u.Rate != 0 {
+		t.Fatalf("jump: %+v", u)
+	}
+	p.Handle(2, 9002, t0.Add(5*time.Second))
+	for i := 6; i <= 8; i++ {
+		u, _ = p.Handle(2, 10, t0.Add(time.Duration(i)*time.Second))
+	}
+	if !u.Rebased || !u.HasRate || u.Rate != 0 {
+		t.Fatalf("rebase: %+v", u)
+	}
+	if got := p.Tick(t0.Add(time.Hour)); len(got) != 0 {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// Only gas uses the window: water keeps the tick-to-tick rate and decay.
+func TestWaterRateUnchanged(t *testing.T) {
+	t.Parallel()
+	water := config.Meter{ID: 3, Name: "W", Type: "water", Multiplier: 1, Unit: "gal", MaxDelta: 100}
+	p := New(slog.New(slog.NewTextHandler(io.Discard, nil)), []config.Meter{water})
+	p.SilenceAfter = 30 * time.Minute
+	if u, _ := p.Handle(3, 100, t0); u.HasRate {
+		t.Fatalf("%+v", u)
+	}
+	p.Handle(3, 101, t0.Add(time.Minute))
+	if u, _ := p.Handle(3, 102, t0.Add(2*time.Minute)); !u.HasRate || !near(u.Rate, 60) {
+		t.Fatalf("%+v", u)
+	}
+	if got := p.Tick(t0.Add(12 * time.Minute)); len(got) != 1 || !near(got[0].Rate, 6) {
+		t.Fatalf("%+v", got)
+	}
+	if got := p.Tick(t0.Add(time.Hour)); len(got) != 1 || got[0].HasRate {
+		t.Fatalf("%+v", got)
 	}
 }
 
@@ -251,21 +404,21 @@ func TestUnchangedReadingsDecayRate(t *testing.T) {
 	for _, every := range []time.Duration{5, 15, 30, 60} {
 		every *= time.Second
 		p := newP()
-		p.Handle(2, 1000, t0)
-		p.Handle(2, 1001, t0.Add(18*time.Second))
+		p.Handle(1, 1000, t0)
+		p.Handle(1, 1001, t0.Add(18*time.Second))
 		last := t0.Add(36 * time.Second)
-		p.Handle(2, 1002, last) // 1 ft3 in 18 s = 200 ft3/h
+		p.Handle(1, 1002, last) // 1 kWh in 18 s = 200 kW
 		var rate float64
 		check := func(u Update) {
 			rate = u.Rate
-			if bound := RateOf(gas, gas.Multiplier, u.Now.Sub(last).Seconds()); u.Rate > bound+1e-9 {
+			if bound := RateOf(elec, elec.Multiplier, u.Now.Sub(last).Seconds()); u.Rate > bound+1e-9 {
 				t.Fatalf("every %s: %v after %s, bound %v", every, u.Rate, u.Now.Sub(last), bound)
 			}
 		}
 		for d := time.Second; d <= time.Hour; d += time.Second {
 			now := last.Add(d)
 			if d%every == 0 {
-				if u, ok := p.Handle(2, 1002, now); ok {
+				if u, ok := p.Handle(1, 1002, now); ok {
 					if !u.At.Equal(now) {
 						t.Fatalf("At must be last heard: %+v", u)
 					}
@@ -278,7 +431,7 @@ func TestUnchangedReadingsDecayRate(t *testing.T) {
 				}
 			}
 		}
-		if rate > 1.1 {
+		if rate > 1100 {
 			t.Fatalf("every %s: rate %v after 1h", every, rate)
 		}
 	}

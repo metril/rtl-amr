@@ -16,8 +16,9 @@ decoder -> pipeline (dedupe / regression / jump / rate) -> MQTT (HA discovery) +
 - Clients of the mux get the cached 12-byte dongle header then a copy of the IQ stream. Their commands are
   **dropped**; only rtl-amr tunes the dongle. A client that falls behind is disconnected, never the decoder.
 - Pipeline: drops duplicates, rejects counter regressions and implausible jumps (accepted only if the same
-  value repeats 3 times), scales by the multiplier, estimates power (W) / flow (ft³/h) between counter ticks, and
-  between ticks publishes a decaying upper bound (at most 1 count / elapsed) no more than once per 60 s.
+  value repeats 3 times) and scales by the multiplier. Gas flow (ft³/h) is what was counted in the last 15 min.
+  Power (W) and water flow are taken between counter ticks, and between ticks a decaying upper bound
+  (at most 1 count / elapsed) is published no more than once per 60 s.
 - Monotonic guard: on MQTT connect it subscribes to its own retained state topics and never publishes a total
   lower than the retained one (safe with several receivers).
 
@@ -101,7 +102,7 @@ Tests need no hardware or network. Update MQTT golden files with `go test ./inte
 
 - rtl-amr is proprietary software (see `LICENSE`). It uses the third-party `rtlamr` decoder library (AGPL-3.0).
 - Counters are 24-bit; a rollover (16,777,215 -> 0) is detected and the total keeps rising.
-- Flow and Power fall towards zero after usage stops but never reach it, because the meter reports only whole
-  counts. Totals and costs are unaffected. With the default gas multiplier, Flow is at most 0.10 ft³/min after
-  10 min, 0.02 after 1 h, and shows 0.00 after about 3.5 h. Use a threshold such as > 0.2 ft³/min for "gas is
-  running", and treat Power as an average over the last kWh.
+- Gas Flow is a 15 min average, 0 when nothing was counted, so it adds up to the Gas total. Gas used while the
+  meter is not heard appears at the next reading. Flow is unavailable only after 48 h without messages.
+- Water Flow and Power fall towards zero after usage stops but never reach it, because the meter reports only
+  whole counts. Totals and costs are unaffected. Treat Power as an average over the last kWh.

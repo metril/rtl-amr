@@ -9,7 +9,7 @@
     "name": "Gas Meter"
   },
   "device_class": "volume_flow_rate",
-  "expire_after": 3600,
+  "expire_after": 172800,
   "has_entity_name": true,
   "name": "Flow",
   "origin": {
