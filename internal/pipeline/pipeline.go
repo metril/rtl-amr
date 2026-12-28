@@ -1,5 +1,7 @@
 // Package pipeline turns raw SCM counter readings into validated updates:
-// dedupe, regression/jump rejection, scaling and rate estimation.
+// dedupe, regression/jump rejection, scaling and rate estimation. Gas flow is
+// what was counted in the last flowWindow; electric and water rates are taken
+// between counter ticks and decay while no tick arrives.
 package pipeline
 
 import (
@@ -16,7 +18,7 @@ type Kind int
 const (
 	// KindReading is a genuine counter change.
 	KindReading Kind = iota
-	// KindDecay is a rate-only update while no counter tick arrives.
+	// KindDecay is a rate-only update: the rate fell without a new count.
 	KindDecay
 	// KindSeen is a heartbeat: meter heard, counter unchanged.
 	KindSeen
@@ -76,6 +78,16 @@ func RateOf(m config.Meter, delta, secs float64) float64 {
 
 const counterSpan = 1 << 24 // SCM consumption is a 24-bit counter
 
+// flowWindow is the span gas flow is averaged over: about four 2 ft³ steps of a
+// water heater burner. Any window gives the same integral.
+const flowWindow = 15 * time.Minute
+
+// count is a counter increase accepted at a given time.
+type count struct {
+	at    time.Time
+	delta uint64
+}
+
 type state struct {
 	have       bool
 	raw        uint32
@@ -90,6 +102,7 @@ type state struct {
 	lastPub    time.Time
 	pendRaw    uint32
 	pendN      int
+	counts     []count // gas only: increases still inside flowWindow
 }
 
 // Pipeline holds per-meter state. Not safe for concurrent use; own it from one goroutine.
@@ -97,7 +110,7 @@ type Pipeline struct {
 	Log          *slog.Logger
 	PublishEvery time.Duration // min gap for Seen/Decay updates
 	ConfirmJumps int           // identical out-of-range readings required to accept a jump/regression
-	SilenceAfter time.Duration // stop decaying and clear the rate after this much silence (0 = never)
+	SilenceAfter time.Duration // clear a non-gas rate after this much silence (0 = never)
 
 	meters map[uint32]config.Meter
 	st     map[uint32]*state
@@ -120,8 +133,24 @@ func (p *Pipeline) Seed(id uint32, total float64) {
 	}
 }
 
+// windowRate drops the counts that have left flowWindow and returns the flow of
+// the rest.
+func windowRate(m config.Meter, s *state, now time.Time) float64 {
+	for len(s.counts) > 0 && now.Sub(s.counts[0].at) >= flowWindow {
+		s.counts = s.counts[1:]
+	}
+	var sum uint64
+	for _, c := range s.counts {
+		sum += c.delta
+	}
+	return RateOf(m, float64(sum)*m.Multiplier, flowWindow.Seconds())
+}
+
 func (p *Pipeline) update(m config.Meter, s *state, k Kind, now time.Time) Update {
 	s.lastPub = now
+	if m.Type == "gas" { // so s.rate is always the last published flow
+		s.rate, s.hasRate = windowRate(m, s, now), true
+	}
 	return Update{Meter: m, Kind: k, Raw: s.raw, Total: float64(s.eff) * m.Multiplier, Rate: s.rate, HasRate: s.hasRate, At: s.lastHeard, Now: now}
 }
 
@@ -185,7 +214,11 @@ func (p *Pipeline) Handle(id, raw uint32, now time.Time) (Update, bool) {
 		if now.Sub(s.lastPub) >= p.PublishEvery {
 			// This resets the timer Tick waits on, so decay here too.
 			k := KindSeen
-			if decay(m, s, now) {
+			if m.Type == "gas" {
+				if windowRate(m, s, now) != s.rate {
+					k = KindDecay
+				}
+			} else if decay(m, s, now) {
 				k = KindDecay
 			}
 			return p.update(m, s, k, now), true
@@ -199,6 +232,7 @@ func (p *Pipeline) Handle(id, raw uint32, now time.Time) (Update, bool) {
 		}
 		p.Log.Warn("sustained regression, re-baselining", "meter", id, "raw", raw)
 		s.floor, s.offset, s.pendN = 0, 0, 0
+		s.counts = nil
 		s.have, s.raw, s.eff, s.lastChange, s.haveTick, s.hasRate = true, raw, uint64(raw), now, false, false
 		u := p.update(m, s, KindReading, now)
 		u.Rebased = true
@@ -214,6 +248,11 @@ func (p *Pipeline) Handle(id, raw uint32, now time.Time) (Update, bool) {
 		}
 		p.Log.Warn("jump confirmed by repeats, accepted", "meter", id, "raw", raw)
 		s.haveTick, s.hasRate = false, false
+		s.counts = nil
+	case m.Type == "gas":
+		if delta > 0 {
+			s.counts = append(s.counts, count{now, delta})
+		}
 	case s.have && s.haveTick:
 		s.rate = RateOf(m, float64(delta)*m.Multiplier, now.Sub(s.lastChange).Seconds())
 		s.hasRate = true
@@ -239,16 +278,27 @@ func decay(m config.Meter, s *state, now time.Time) bool {
 	return true
 }
 
-// Tick emits decayed-rate updates for meters that have gone without a counter
-// tick: the rate cannot exceed one count over the elapsed time. Once a meter
-// has been silent longer than SilenceAfter the rate is cleared instead.
+// Tick emits rate-only updates. A gas flow is published as soon as a count
+// leaves flowWindow, ignoring PublishEvery so the flow integrates to the total.
+// Other meters decay once they go without a counter tick: the rate cannot
+// exceed one count over the elapsed time. Once such a meter has been silent
+// longer than SilenceAfter the rate is cleared instead.
 func (p *Pipeline) Tick(now time.Time) []Update {
 	var out []Update
 	for id, s := range p.st {
-		if !s.have || !s.hasRate || now.Sub(s.lastPub) < p.PublishEvery {
+		if !s.have || !s.hasRate {
 			continue
 		}
 		m := p.meters[id]
+		if m.Type == "gas" {
+			if windowRate(m, s, now) != s.rate {
+				out = append(out, p.update(m, s, KindDecay, now))
+			}
+			continue
+		}
+		if now.Sub(s.lastPub) < p.PublishEvery {
+			continue
+		}
 		if p.SilenceAfter > 0 && now.Sub(s.lastHeard) > p.SilenceAfter {
 			s.hasRate, s.rate = false, 0
 			out = append(out, p.update(m, s, KindDecay, now))

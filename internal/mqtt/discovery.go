@@ -94,7 +94,8 @@ func Discovery(t Topics, m config.Meter) []DiscoveryMsg {
 		c["value_template"], c["suggested_display_precision"] = "{{ value_json.total }}", 2
 		add("gas", c)
 		f := base("flow", "Flow")
-		setFlow(f, "ft³") // the gas rate is always ft³/h
+		setFlow(f, "ft³")          // the gas rate is always ft³/h
+		f["expire_after"] = 172800 // 0 is a valid reading; unavailable means the meter is lost
 		add("flow", f)
 	default: // water
 		c := base("water", "Water")
