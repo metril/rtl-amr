@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.3](https://github.com/metril/rtl-amr/compare/v1.0.2...v1.0.3) (2026-12-28)
+
+
+### Bug Fixes
+
+* make gas flow a 15 minute average that adds up to the total and stays available ([#16](https://github.com/metril/rtl-amr/issues/16)) ([ac069a7](https://github.com/metril/rtl-amr/commit/ac069a79405a86f8cb1ed44e11c2e308971245d1))
+
 ## [1.0.2](https://github.com/metril/rtl-amr/compare/v1.0.1...v1.0.2) (2026-12-23)
 
 
